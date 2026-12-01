@@ -86,7 +86,7 @@ const ID_TO_META = {
   "ch5-t3": {icon:"/images/chart/ch5-t3-扣鈕扣.png", title:"扣鈕扣：穿上魔法披風"},
 };
 
-// 鈕扣關：錄影而不是拍照
+// 鈕扣關：按「開始測驗」計時，完成後按鈕停止計時並拍上方照片評分
 const BUTTON_TASKS = ["ch5-t2", "ch5-t3"];
 
 const els = {
@@ -176,8 +176,10 @@ function updateStatus(message, type = 'info') {
       els.placeholderText.textContent = '遊戲準備中...';
     }
   } else if (BUTTON_TASKS.includes(id)) {
-    els.shotBtn.textContent = "開始錄影";
-    els.shotBtn.dataset.icon = "rec";
+    els.shotBtn.textContent = "開始測驗";
+    els.shotBtn.dataset.icon = "play";
+    els.stopBtn.textContent = "完成、拍照並進下一關";
+    els.stopBtn.dataset.icon = "camera";
   } else {
       els.shotBtn.textContent = "拍照、存檔並進下一關";
   }
@@ -583,58 +585,66 @@ async function closeCamera() {
   }
 }
 
-// 鈕扣關：開始錄影
-async function startRecording() {
+// 鈕扣關：通知後端開始 / 停止計時（計時存在共享 DB，評分時讀回秒數）
+async function buttonTimer(action, uid) {
+  const response = await fetch('/button-timer', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: id, action: action, uid: uid })
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok || !result.success) throw new Error(result.error || `計時${action}失敗`);
+}
+
+// 鈕扣關：開始測驗
+async function startButtonTest() {
+  els.shotBtn.disabled = true;
   try {
     const uid = await getUid() || 'default';
-    updateStatus('正在開始錄影...', 'loading');
-    const response = await fetch('/opencv-camera/record/start', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ task_id: id, uid: uid })
-    });
-    const result = await response.json();
-    if (!result.success) {
-      updateStatus(`開始錄影失敗：${result.error || ''}`, 'error');
-      return;
-    }
+    updateStatus('正在開始計時...', 'loading');
+    await buttonTimer('start', uid);
     els.shotBtn.style.display = 'none';
     els.stopBtn.style.display = 'inline-flex';
-    document.body.classList.add('is-recording');
-    updateStatus('錄影中', 'recording');
+    updateStatus('測驗中，完成後按下方按鈕拍照', 'recording');
   } catch (err) {
-    console.error('開始錄影失敗:', err);
-    updateStatus('開始錄影失敗', 'error');
+    console.error('開始計時失敗:', err);
+    updateStatus(`開始計時失敗：${err.message}`, 'error');
+    els.shotBtn.disabled = false;
   }
 }
 
-// 鈕扣關：停止錄影並關閉相機
-async function stopRecording() {
+// 鈕扣關：停止計時 → 拍上方照片 → 背景分析 → 下一關
+async function finishButtonTest() {
+  els.stopBtn.disabled = true;
   try {
-    els.stopBtn.disabled = true;
-    document.body.classList.remove('is-recording');
-    updateStatus('正在存檔...', 'loading');
-    const response = await fetch('/opencv-camera/record/stop', { method: 'POST' });
-    const result = await response.json();
-    await closeCamera();
-    if (result.success) {
-      updateStatus('錄影完成！準備進下一關...', 'success');
-      await new Promise(r => setTimeout(r, 800));
-      goNext();
-    } else {
-      updateStatus(`停止錄影失敗：${result.error || ''}`, 'error');
+    const uid = await getUid() || 'default';
+    try {
+      await buttonTimer('stop', uid);
+    } catch (err) {
+      // 沒停到計時照樣拍照評分，後端會以「無計時紀錄」給分
+      console.warn('停止計時失敗:', err);
     }
+    updateStatus('正在拍照（上方鏡頭）...', 'loading');
+    await captureWithCamera(getCameraIndex("top"), id, uid, true);
+    await closeCamera();
+
+    updateStatus('正在分析並寫入資料庫...', 'loading');
+    await triggerBackgroundAnalysis(id, uid);
+
+    updateStatus('存檔完成！準備進下一關...', 'success');
+    await new Promise(r => setTimeout(r, 800));
+    goNext();
   } catch (err) {
-    console.error('停止錄影失敗:', err);
-    updateStatus('停止錄影失敗', 'error');
-  } finally {
+    console.error('拍照失敗:', err);
+    updateStatus(`拍照失敗：${err.message}，請再按一次`, 'error');
     els.stopBtn.disabled = false;
+    if (!cameraActive) await openCamera();
   }
 }
 
 function shotBtnClickHandler() {
     if (BUTTON_TASKS.includes(id)) {
-      startRecording();
+      startButtonTest();
       return;
     }
     takeShot(); 
@@ -643,7 +653,7 @@ function shotBtnClickHandler() {
 els.shotBtn.addEventListener("click", shotBtnClickHandler);
 if (els.stopBtn) {
   els.stopBtn.addEventListener("click", () => {
-    if (BUTTON_TASKS.includes(id)) stopRecording();
+    if (BUTTON_TASKS.includes(id)) finishButtonTest();
   });
 }
 
