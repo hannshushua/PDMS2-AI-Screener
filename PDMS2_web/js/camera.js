@@ -624,6 +624,8 @@ async function finishButtonTest() {
       // 沒停到計時照樣拍照評分，後端會以「無計時紀錄」給分
       console.warn('停止計時失敗:', err);
     }
+    // 計時已停，倒數讓小朋友把手移開布條再拍
+    await countdown(waittime);
     updateStatus('正在拍照（上方鏡頭）...', 'loading');
     await captureWithCamera(getCameraIndex("top"), id, uid, true);
     await closeCamera();
