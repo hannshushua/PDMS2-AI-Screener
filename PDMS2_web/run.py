@@ -1863,6 +1863,48 @@ def run_python_script():
         return jsonify({"success": False, "error": str(e)}), 500
 
 
+# =========================
+# Ch5-t2 / Ch5-t3：鈕扣關計時（main.py start / stop 寫進共享 DB 計時表，評分時遠端 main.py 讀回秒數）
+# =========================
+BUTTON_TIMER_TASKS = ("ch5-t2", "ch5-t3")
+
+
+@app.post("/button-timer")
+def button_timer():
+    data = request.get_json() or {}
+    task = (data.get("id") or "").strip().lower()
+    action = (data.get("action") or "").strip()
+    uid = (data.get("uid") or "").strip() or session.get("uid")
+    if task not in BUTTON_TIMER_TASKS or action not in ("start", "stop") or not uid:
+        return jsonify({"success": False, "error": "參數錯誤"}), 400
+
+    main_path = ROOT / task / "main.py"
+    child_env = os.environ.copy()
+    child_env["PYTHONIOENCODING"] = "utf-8"
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(main_path), action, uid],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            env=child_env,
+        )
+    except Exception as e:
+        write_to_console(f"[{task}] 計時 {action} 失敗: {e}", "ERROR")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        write_to_console(f"[{task}] 計時 {action} 失敗 (exit {proc.returncode}): {err}", "ERROR")
+        return jsonify({"success": False, "error": err[-300:]}), 500
+
+    write_to_console(f"[{task}] 計時 {action}: uid={uid}\n{proc.stdout.strip()}", "INFO")
+    return jsonify({"success": True})
+
+
 @app.get("/check-task/<task_id>")
 def check_task_status(task_id):
     if task_id not in processing_tasks:
