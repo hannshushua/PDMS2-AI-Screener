@@ -1,175 +1,95 @@
-# main.py — ch2-t6 兩點連線 AI 評分版 (Web 後端呼叫用)
+# main.py — ch2-t6 兩點連線評分（PDMS-2 第 67 題，標準見 RAG/PDMS2.md）
 import os
 import sys
+
+# 沒接住的例外（例如 import torch 失敗）結束碼是 1，會被 web.py 當成 1 分，所以一律改成 -1 回報分析失敗
+def _exit_on_crash(*exc_info):
+    sys.__excepthook__(*exc_info)
+    sys.stdout.flush()
+    os._exit(-1)
+sys.excepthook = _exit_on_crash
+
+from pathlib import Path
+
 import cv2
 import numpy as np
 import torch
-import segmentation_models_pytorch as smp
-from skimage.morphology import skeletonize
-from pathlib import Path
 
-from get_cm1 import perform_crop
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from ch2_sheet import crop_sheet, load_unet, get_red_mask
 
-BASE_DIR = Path(__file__).resolve().parent
-LINE_MODEL_PATH = os.path.join(BASE_DIR.parent, "models", "line_model.pth")  # PDMS2_web/models，ch2-t4/6 共用
-PIXEL_PER_CM = 100  # 裁切後 100px = 1cm
+LINE_MODEL_PATH = ROOT / "models" / "line_model.pth"
+SCORE2_CM = 0.7  # 標準 0.6 + 量測誤差緩衝 0.1
+SCORE1_CM = 1.3  # 標準 1.2 + 緩衝 0.1
 
-def return_score(score: int):
-    sys.exit(int(score))
 
-def get_red_line_skeleton(img, model, device):
+def find_two_dots(img):
+    """開運算先把碰到圓點的細紅線削掉，剩下的圓形就是印刷圓點"""
     h, w = img.shape[:2]
-    img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    full_mask = np.zeros((h, w), dtype=np.uint8)
-    patch_size = 512
+    dark = (cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) < 135).astype(np.uint8) * 255
+    m = int(0.08 * w)  # 排除紙張邊緣與影印外框
+    dark[:m] = dark[h - m:] = 0
+    dark[:, :m] = dark[:, w - m:] = 0
+    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (35, 35)))
+    _, _, stats, centers = cv2.connectedComponentsWithStats(dark)
+    dots = [i for i in range(1, len(stats))
+            if min(stats[i][2:4]) / max(stats[i][2:4]) > 0.7 and stats[i][4] < 9000]
+    dots = sorted(dots, key=lambda i: -stats[i][4])[:2]
+    return sorted((centers[i] for i in dots), key=lambda c: c[0])
 
-    for y in range(0, h, patch_size):
-        for x in range(0, w, patch_size):
-            y_end = min(y + patch_size, h)
-            x_end = min(x + patch_size, w)
-            patch = img_rgb[y:y_end, x:x_end]
-            ph, pw = patch.shape[:2]
 
-            input_p = np.zeros((512, 512, 3), dtype=np.uint8)
-            input_p[:ph, :pw] = patch
-            input_t = (
-                torch.from_numpy(input_p).permute(2, 0, 1).float() / 255.0
-                - torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
-            ) / torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+def analyze(img, px_per_cm):
+    """量兩點之間紅線離「兩點直線」的最大距離"""
+    result = img.copy()
+    dots = find_two_dots(img)
+    if len(dots) < 2:
+        return -1, "Detection Failed: dots not found", result
+    a, b = dots
+    length = np.linalg.norm(b - a)
+    along = (b - a) / length
+    normal = np.array([-along[1], along[0]])
 
-            with torch.no_grad():
-                pred = model(input_t.unsqueeze(0).to(device))
-                p_mask = (pred > 0.4).cpu().numpy().squeeze()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    ys, xs = np.where(get_red_mask(img, load_unet(LINE_MODEL_PATH, device), device))
+    pts = np.c_[xs, ys] - a
+    pos, off = pts @ along, pts @ normal
+    near = np.abs(off) < 3 * px_per_cm
+    pos, off = pos[near], off[near]
 
-            full_mask[y:y_end, x:x_end] = (p_mask[:ph, :pw] * 255).astype(np.uint8)
+    steps = np.arange(0, length, 10)
+    centers = [(s, off[(pos >= s) & (pos < s + 10)].mean()) for s in steps if ((pos >= s) & (pos < s + 10)).any()]
+    cv2.line(result, tuple(int(v) for v in a), tuple(int(v) for v in b), (255, 255, 0), 3)
+    for s, o in centers:
+        cv2.circle(result, tuple(int(v) for v in a + along * s + normal * o), 4, (0, 255, 255), -1)
+    if len(centers) < 0.5 * len(steps):
+        return -1, "Detection Failed: no red line", result
 
-    num, labels, stats, _ = cv2.connectedComponentsWithStats(full_mask)
-    best_label, max_area = -1, 0
-    for i in range(1, num):
-        if stats[i, cv2.CC_STAT_AREA] > max_area and stats[i, cv2.CC_STAT_WIDTH] > 100:
-            max_area = stats[i, cv2.CC_STAT_AREA]
-            best_label = i
+    max_dist = max(abs(o) for _, o in centers) / px_per_cm
+    score = 2 if max_dist < SCORE2_CM else (1 if max_dist <= SCORE1_CM else 0)
+    return score, f"Score: {score} | Max: {max_dist:.2f}cm", result
 
-    if best_label == -1:
-        return None, None
-
-    line_mask = np.zeros_like(full_mask)
-    line_mask[labels == best_label] = 1
-    skel = skeletonize(line_mask).astype(np.uint8) * 255
-    y_coords, x_coords = np.where(skel > 0)
-    return list(zip(x_coords, y_coords)), skel
-
-def get_two_dots_coords(img):
-    h, w = img.shape[:2]
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    _, b_mask = cv2.threshold(gray, 80, 255, cv2.THRESH_BINARY_INV)
-
-    # 排除四周 10% 邊緣（紙張邊界陰影）
-    m_h, m_w = int(h * 0.1), int(w * 0.1)
-    b_mask[:m_h, :] = 0
-    b_mask[h - m_h:, :] = 0
-    b_mask[:, :m_w] = 0
-    b_mask[:, w - m_w:] = 0
-
-    num, labels, stats, centroids = cv2.connectedComponentsWithStats(b_mask)
-    candidates = []
-    for i in range(1, num):
-        area = stats[i, cv2.CC_STAT_AREA]
-        sw = stats[i, cv2.CC_STAT_WIDTH]
-        sh = stats[i, cv2.CC_STAT_HEIGHT]
-        ratio = min(sw, sh) / max(sw, sh)
-        if 400 < area < 8000 and ratio > 0.7:
-            cx, cy = centroids[i]
-            candidates.append({'pos': (int(cx), int(cy)), 'area': area})
-
-    candidates = sorted(candidates, key=lambda x: x['area'], reverse=True)[:2]
-    dots = sorted([c['pos'] for c in candidates], key=lambda d: d[0])
-    return (dots[0], dots[1]) if len(dots) >= 2 else (None, None)
-
-def point_to_segment_dist(px, py, dot1, dot2):
-    x1, y1 = dot1
-    x2, y2 = dot2
-    dx, dy = x2 - x1, y2 - y1
-    l2 = dx * dx + dy * dy
-    if l2 == 0:
-        return np.sqrt((px - x1) ** 2 + (py - y1) ** 2)
-    t = max(0, min(1, ((px - x1) * dx + (py - y1) * dy) / l2))
-    return np.sqrt((px - (x1 + t * dx)) ** 2 + (py - (y1 + t * dy)) ** 2)
 
 def main():
     if len(sys.argv) < 3:
         print("用法：python main.py <uid> <img_id>", file=sys.stderr)
-        return_score(-1)
-
-    uid = sys.argv[1]
+        sys.exit(-1)
+    folder = ROOT / "kid" / sys.argv[1]
     img_id = sys.argv[2]
+    cropped_path = folder / f"{img_id}_cropped.jpg"
+    result_path = folder / f"{img_id}_result.jpg"
 
-    origin_path = os.path.join(BASE_DIR.parent, "kid", uid, f"{img_id}.jpg")
-    cropped_path = os.path.join(BASE_DIR.parent, "kid", uid, f"{img_id}_cropped.jpg")
-    result_path = os.path.join(BASE_DIR.parent, "kid", uid, f"{img_id}_result.jpg")
+    px_per_cm = crop_sheet(folder / f"{img_id}.jpg", cropped_path)
+    if px_per_cm is None:
+        sys.exit(-1)
+    score, text, result_img = analyze(cv2.imread(str(cropped_path)), px_per_cm)
 
-    # 1. AI 紙張裁切
-    print("開始 AI 紙張裁切...")
-    if not perform_crop(origin_path, cropped_path):
-        print("裁切失敗", file=sys.stderr)
-        return_score(-1)
+    color = (0, 0, 255) if score < 0 else (0, 160, 0)
+    cv2.putText(result_img, text, (50, 120), cv2.FONT_HERSHEY_SIMPLEX, 2, color, 5)
+    cv2.imwrite(str(result_path), result_img)
+    print(f"結果圖已儲存：{result_path} | {text} | 得分：{score}")
+    sys.exit(score)
 
-    img = cv2.imread(cropped_path)
-    if img is None:
-        print(f"裁切圖讀取失敗：{cropped_path}", file=sys.stderr)
-        return_score(-1)
-
-    # 2. 載入紅線模型
-    if not os.path.exists(LINE_MODEL_PATH):
-        print(f"找不到紅線模型：{LINE_MODEL_PATH}", file=sys.stderr)
-        return_score(-1)
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = smp.Unet(encoder_name="resnet34", in_channels=3, classes=1, activation='sigmoid')
-    model.load_state_dict(torch.load(LINE_MODEL_PATH, map_location=device))
-    model.to(device).eval()
-
-    # 3. 偵測紅線骨架與兩個黑點
-    red_points, skel_red = get_red_line_skeleton(img, model, device)
-    dot1, dot2 = get_two_dots_coords(img)
-
-    score = 0
-    result_img = img.copy()
-
-    if red_points and dot1 and dot2:
-        pixel_dists = [point_to_segment_dist(x, y, dot1, dot2) for x, y in red_points]
-        max_dist_cm = max(pixel_dists) / PIXEL_PER_CM
-
-        # PDMS-2 Item 67 評分標準
-        score = 2 if max_dist_cm < 0.6 else (1 if max_dist_cm <= 1.2 else 0)
-
-        # 畫出結果
-        cv2.line(result_img, dot1, dot2, (255, 255, 0), 4)
-        visible_skel = cv2.dilate(skel_red, np.ones((3, 3), np.uint8))
-        result_img[visible_skel > 0] = [0, 255, 255]
-        cv2.putText(
-            result_img,
-            f"Score: {score} | Max: {max_dist_cm:.2f}cm",
-            (50, 150),
-            cv2.FONT_HERSHEY_SIMPLEX, 3, (0, 255, 0), 5
-        )
-    else:
-        print("偵測失敗：找不到紅線或兩個點", file=sys.stderr)
-        cv2.putText(
-            result_img,
-            "Detection Failed",
-            (50, 150),
-            cv2.FONT_HERSHEY_SIMPLEX, 3, (0, 0, 255), 5
-        )
-
-    cv2.imwrite(result_path, result_img)
-    print(f"結果圖已儲存：{result_path} | 得分：{score}")
-    return_score(score)
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as e:
-        # 沒接住的例外結束碼是 1，會被當成 1 分，所以要攔下來回報失敗
-        print(f"[ERROR] ch2-t6 執行失敗: {e}", file=sys.stderr)
-        return_score(-1)
+    main()
