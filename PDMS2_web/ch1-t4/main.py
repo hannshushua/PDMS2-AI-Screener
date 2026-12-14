@@ -144,7 +144,7 @@ def analyze_image_top(frame, model):
                 edge1, edge2 = box[1] - box[0], box[2] - box[1]
                 angle = np.arctan2(edge1[1], edge1[0]) * 180 / np.pi if np.linalg.norm(edge1) > np.linalg.norm(edge2) else np.arctan2(edge2[1], edge2[0]) * 180 / np.pi
                 angle_diff = abs(angle) % 90
-                rotate_ok = (angle_diff <= 10 or angle_diff >= 80)
+                rotate_ok = (angle_diff <= 30 or angle_diff >= 60)
                 rotate_ok_list.append(rotate_ok)
                 cv2.drawContours(cropped, [box], 0, (0, 255, 0) if rotate_ok else (0, 0, 255), 2)
 

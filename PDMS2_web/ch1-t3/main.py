@@ -162,7 +162,7 @@ def analyze_image_top(frame, model, initial_get_point=2):
                 angle = np.arctan2(edge1[1], edge1[0]) * 180 / np.pi if np.linalg.norm(edge1) > np.linalg.norm(edge2) else np.arctan2(edge2[1], edge2[0]) * 180 / np.pi
                 
                 angle_diff = abs(angle) % 90
-                rotate_ok = (angle_diff <= 10 or angle_diff >= 80)
+                rotate_ok = (angle_diff <= 30 or angle_diff >= 60)
                 rotate_ok_list.append(rotate_ok)
                 cv2.drawContours(cropped, [box], 0, (0, 255, 0) if rotate_ok else (0, 0, 255), 2)
 
@@ -189,7 +189,7 @@ def analyze_image_top(frame, model, initial_get_point=2):
 # ================== 側視圖 (SIDE View) 分析 ==================
 CONF_SIDE = 0.75
 # GAP_RATIO：縫隙需超過積木寬度的幾成才算「有縫隙」，數值越大越不敏感
-# 注意：本關（階梯）有縫隙會扣分，此值調低會變嚴格（與 ch1-t2/t4 統一為 0.08）
+# 注意：本關（階梯）有縫隙會扣分，此值調低會變嚴格（與 ch1-t4 統一為 0.08；ch1-t2 有縫才得分，已改 0.05）
 GAP_RATIO = 0.08
 
 def analyze_image_side(img_path, model):

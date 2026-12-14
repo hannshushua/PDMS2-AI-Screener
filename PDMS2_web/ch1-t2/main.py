@@ -161,7 +161,7 @@ def analyze_image_top(frame, initial_get_point=2):
                 edge2 = box[2] - box[1]
                 angle = np.arctan2(edge1[1], edge1[0]) * 180 / np.pi if np.linalg.norm(edge1) > np.linalg.norm(edge2) else np.arctan2(edge2[1], edge2[0]) * 180 / np.pi
                 angle = abs(angle) % 90
-                rotate_ok = (angle <= 10 or angle >= 80)
+                rotate_ok = (angle <= 30 or angle >= 60)
                 rotate_ok_list.append(rotate_ok)
                 cv2.drawContours(cropped, [box], 0, (0, 255, 0) if rotate_ok else (0, 0, 255), 2)
 
@@ -263,8 +263,8 @@ def analyze_image_side(img_path, model):
     # ====== 5. 縫隙檢查與形狀分析邏輯維持原樣 ======
     # GAP_RATIO：縫隙需超過積木寬度的幾成才算「有縫隙」
     # 本關「有縫隙」才拿 2 分，調低 = 更容易認定有縫 = 對小朋友寬鬆
-    # 與 ch1-t3/t4 統一為 0.08
-    GAP_RATIO = 0.08
+    # 0.08 時中層縫隙常量到 ~0.07 W 被漏掉，放寬到 0.05（ch1-t3/t4 仍為 0.08）
+    GAP_RATIO = 0.05
     # 滿分需要幾對相鄰積木有縫（底層 2 對 + 中層 1 對，全部共 3 對）
     # 要三對全中才給 2 分，不足則 1 分
     MIN_GAP_PAIRS = 3
